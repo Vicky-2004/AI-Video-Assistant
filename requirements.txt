@@ -2,18 +2,17 @@
 # YouTube Audio Download
 yt-dlp
 
-# Local Audio Transcription
+# Audio Transcription
 faster-whisper
 openai-whisper
-
-# Audio Processing
 pydub
 
-# LangChain and AI APIs
+# LangChain
 langchain
 langchain-core
 langchain-mistralai
 langchain-groq
+langchain-text-splitters
 
 # RAG and Vector Database
 langchain-chroma
@@ -23,7 +22,7 @@ sentence-transformers
 # Translation
 deep-translator
 
-# Streamlit UI
+# Streamlit
 streamlit
 
 # PDF Export
