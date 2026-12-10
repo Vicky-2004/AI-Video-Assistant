@@ -4,7 +4,7 @@
 streamlit>=1.50.0,<2.0.0
 
 # YouTube Audio Download & Audio Processing
-yt-dlp>=2025.1.1
+yt-dlp[default,deno]>=2026.12.06
 pydub>=0.25.1
 audioop-lts>=0.2.1; python_version >= "3.13"
 
