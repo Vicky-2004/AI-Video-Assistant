@@ -1,0 +1,28 @@
+
+# YouTube Audio Download
+yt-dlp
+
+# Local Audio Transcription
+faster-whisper
+
+# LangChain and Mistral API
+langchain
+langchain-core
+langchain-mistralai
+
+# RAG and Vector Database
+langchain-chroma
+chromadb
+sentence-transformers
+
+# Translation: Hindi to English
+deep-translator
+
+# Streamlit UI
+streamlit
+
+# PDF Export
+reportlab
+
+# Environment Variables
+python-dotenv
