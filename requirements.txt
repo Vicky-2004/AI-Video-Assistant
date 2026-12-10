@@ -26,3 +26,5 @@ reportlab
 
 # Environment Variables
 python-dotenv
+
+pydub
