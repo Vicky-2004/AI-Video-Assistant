@@ -1,12 +1,23 @@
 
 import os
+import shutil
 
-os.environ["PATH"] = r"C:\ffmpeg\bin" + os.pathsep + os.environ.get("PATH", "")
+_WINDOWS_FFMPEG_DIR = r"C:\ffmpeg\bin"
+_FFMPEG_DIR = (
+    _WINDOWS_FFMPEG_DIR
+    if os.name == "nt" and os.path.isdir(_WINDOWS_FFMPEG_DIR)
+    else None
+)
+
+if _FFMPEG_DIR and _FFMPEG_DIR not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = _FFMPEG_DIR + os.pathsep + os.environ.get("PATH", "")
 
 import yt_dlp
 from pydub import AudioSegment
 
-AudioSegment.converter = r"C:\ffmpeg\bin\ffmpeg.exe"
+_ffmpeg_exe = shutil.which("ffmpeg")
+if _ffmpeg_exe:
+    AudioSegment.converter = _ffmpeg_exe
 
 DOWNLOAD_DIR = 'downloades'
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
@@ -18,7 +29,6 @@ def download_youtube_audio(url: str) -> str:
     ydl_opts = {
         "format": "bestaudio/best",
         "outtmpl": output_path,
-        "ffmpeg_location": r"C:\ffmpeg\bin",
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -28,6 +38,8 @@ def download_youtube_audio(url: str) -> str:
         ],
         "quiet": True,
     }
+    if _FFMPEG_DIR:
+        ydl_opts["ffmpeg_location"] = _FFMPEG_DIR
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)

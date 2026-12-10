@@ -1,13 +1,17 @@
 from html import escape
+import os
+import sqlite3
+import sys
+
+if sqlite3.sqlite_version_info < (3, 35, 0):
+    try:
+        __import__("pysqlite3")
+        sys.modules["sqlite3"] = sys.modules.pop("pysqlite3")
+    except ImportError:
+        pass
+
 import streamlit as st
 from dotenv import load_dotenv
-from utils.audio_processor import process_input
-from core.transcriber import transcribe_all
-from core.summarizer import summarize, generate_title
-from core.extractor import extract_action_items, extract_key_decisions, extract_questions
-from core.rag_engine import build_rag_chain, ask_question
-
-load_dotenv()
 
 # ─── Page Config ────────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -16,6 +20,29 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+load_dotenv()
+
+
+def _load_secret_env(name: str) -> None:
+    if os.getenv(name):
+        return
+    try:
+        value = st.secrets.get(name)
+    except Exception:
+        value = None
+    if value:
+        os.environ[name] = str(value)
+
+
+for _secret_key in ("GROQ_API_KEY", "SARVAM_API_KEY", "WHISPER_MODEL", "SARVAM_STT_MODEL"):
+    _load_secret_env(_secret_key)
+
+from utils.audio_processor import process_input
+from core.transcriber import transcribe_all
+from core.summarizer import summarize, generate_title
+from core.extractor import extract_action_items, extract_key_decisions, extract_questions
+from core.rag_engine import build_rag_chain, ask_question
 
 # ─── Custom CSS ─────────────────────────────────────────────────────────────────
 st.markdown("""
