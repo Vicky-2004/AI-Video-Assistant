@@ -4,18 +4,23 @@ yt-dlp
 
 # Local Audio Transcription
 faster-whisper
+openai-whisper
 
-# LangChain and Mistral API
+# Audio Processing
+pydub
+
+# LangChain and AI APIs
 langchain
 langchain-core
 langchain-mistralai
+langchain-groq
 
 # RAG and Vector Database
 langchain-chroma
 chromadb
 sentence-transformers
 
-# Translation: Hindi to English
+# Translation
 deep-translator
 
 # Streamlit UI
@@ -26,9 +31,3 @@ reportlab
 
 # Environment Variables
 python-dotenv
-
-pydub
-
-openai-whisper
-
-ffmpeg
