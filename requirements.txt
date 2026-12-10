@@ -28,3 +28,7 @@ reportlab
 python-dotenv
 
 pydub
+
+openai-whisper
+
+ffmpeg
