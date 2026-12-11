@@ -173,6 +173,7 @@ class FallbackPipelineTests(unittest.TestCase):
 
         with (
             patch.object(ap.yt_dlp, "YoutubeDL", FakeSubtitleYDL),
+            patch("main.get_youtube_transcript_supadata", return_value=None),
             patch("main.process_input") as process_mock,
             patch("main.transcribe_all") as transcribe_mock,
             patch("main.generate_title", return_value="Friday Launch"),
@@ -217,6 +218,7 @@ class FallbackPipelineTests(unittest.TestCase):
                 }
 
         with (
+            patch("utils.supadata_client.get_youtube_transcript_supadata", return_value=None),
             patch("utils.audio_processor.yt_dlp.YoutubeDL", FakeAutoSubYDL),
             patch("utils.audio_processor.download_youtube_audio") as audio_dl_mock,
             patch("core.transcriber.transcribe_all") as transcribe_mock,
@@ -258,6 +260,7 @@ class FallbackPipelineTests(unittest.TestCase):
 
         with (
             patch.object(ap.yt_dlp, "YoutubeDL", FakeNoSubYDL),
+            patch("main.get_youtube_transcript_supadata", return_value=None),
             patch("main.process_input", return_value=["chunk_0.wav"]) as process_mock,
             patch("main.transcribe_all", return_value="Audio fallback transcript") as transcribe_mock,
             patch("main.generate_title", return_value="Fallback Title"),
@@ -346,6 +349,7 @@ class FallbackPipelineTests(unittest.TestCase):
             server.server_close()
 
         with (
+            patch("utils.supadata_client.get_youtube_transcript_supadata", return_value=None),
             patch("utils.audio_processor.download_youtube_subtitles", return_value=None),
             patch(
                 "utils.audio_processor.download_youtube_audio",
@@ -378,6 +382,7 @@ class FallbackPipelineTests(unittest.TestCase):
             return [chunk]
 
         with (
+            patch("utils.supadata_client.get_youtube_transcript_supadata") as supadata_mock,
             patch("utils.audio_processor.download_youtube_subtitles") as subs_mock,
             patch("utils.audio_processor.download_youtube_audio") as yt_dl_mock,
             patch("utils.audio_processor.convert_to_wav", side_effect=fake_convert),
@@ -396,6 +401,7 @@ class FallbackPipelineTests(unittest.TestCase):
             at.sidebar.file_uploader(key="media_uploader").upload("meeting.mp3", b"FAKE_MP3_BYTES").run()
             at.sidebar.button(key="analyse_btn").click().run()
 
+        supadata_mock.assert_not_called()
         subs_mock.assert_not_called()
         yt_dl_mock.assert_not_called()
         self.assertFalse(at.exception)

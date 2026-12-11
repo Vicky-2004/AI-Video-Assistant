@@ -36,7 +36,7 @@ def _load_secret_env(name: str) -> None:
         os.environ[name] = str(value)
 
 
-for _secret_key in ("GROQ_API_KEY", "SARVAM_API_KEY", "WHISPER_MODEL", "SARVAM_STT_MODEL"):
+for _secret_key in ("GROQ_API_KEY", "SARVAM_API_KEY", "SUPADATA_API_KEY", "WHISPER_MODEL", "SARVAM_STT_MODEL"):
     _load_secret_env(_secret_key)
 
 from utils.audio_processor import (
@@ -45,6 +45,7 @@ from utils.audio_processor import (
     is_youtube_url,
     process_input,
 )
+from utils.supadata_client import get_youtube_transcript_supadata
 from core.transcriber import transcribe_all
 from core.summarizer import summarize, generate_title
 from core.extractor import extract_action_items, extract_key_decisions, extract_questions
@@ -481,16 +482,22 @@ if run_btn and not st.session_state.processing:
                         out_fh.write(uploaded_file.getbuffer())
                     transcript = _run_audio_pipeline(upload_path, "🔊 Step 1/6: Processing uploaded audio/video…")
             elif is_youtube_url(source_text):
-                update_step("audio", "active", 0.05, "🔊 Step 1/6: Checking YouTube subtitles…")
-                transcript = download_youtube_subtitles(source_text, language=language)
+                update_step("audio", "active", 0.05, "🔊 Step 1/6: Fetching YouTube transcript via Supadata…")
+                transcript = get_youtube_transcript_supadata(source_text, language=language)
                 if transcript:
-                    update_step("audio", "done", 0.18, "📝 Subtitles retrieved (skipped media download)")
-                    update_step("transcript", "done", 0.45, "📝 Transcript prepared from YouTube subtitles")
+                    update_step("audio", "done", 0.18, "📝 Transcript retrieved via Supadata")
+                    update_step("transcript", "done", 0.45, "📝 Transcript ready (skipped media download)")
                 else:
-                    transcript = _run_audio_pipeline(
-                        source_text,
-                        "🔊 Step 1/6: Subtitles unavailable — downloading and processing audio…",
-                    )
+                    update_step("audio", "active", 0.08, "🔊 Step 1/6: Checking YouTube subtitles…")
+                    transcript = download_youtube_subtitles(source_text, language=language)
+                    if transcript:
+                        update_step("audio", "done", 0.18, "📝 Subtitles retrieved (skipped media download)")
+                        update_step("transcript", "done", 0.45, "📝 Transcript prepared from YouTube subtitles")
+                    else:
+                        transcript = _run_audio_pipeline(
+                            source_text,
+                            "🔊 Step 1/6: Subtitles unavailable — downloading and processing audio…",
+                        )
             else:
                 transcript = _run_audio_pipeline(source_text, "🔊 Step 1/6: Processing local audio/video file…")
 
