@@ -2,6 +2,7 @@ from html import escape
 import os
 import sqlite3
 import sys
+import tempfile
 
 if sqlite3.sqlite_version_info < (3, 35, 0):
     try:
@@ -38,7 +39,12 @@ def _load_secret_env(name: str) -> None:
 for _secret_key in ("GROQ_API_KEY", "SARVAM_API_KEY", "WHISPER_MODEL", "SARVAM_STT_MODEL"):
     _load_secret_env(_secret_key)
 
-from utils.audio_processor import process_input
+from utils.audio_processor import (
+    YouTubeMediaForbiddenError,
+    download_youtube_subtitles,
+    is_youtube_url,
+    process_input,
+)
 from core.transcriber import transcribe_all
 from core.summarizer import summarize, generate_title
 from core.extractor import extract_action_items, extract_key_decisions, extract_questions
@@ -339,9 +345,23 @@ for key, default in {
     "processing": False,
     "pipeline_done": False,
     "pipeline_steps": {},
+    "prefer_upload": False,
+    "youtube_403_blocked": False,
+    "pipeline_error": None,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
+
+
+def _on_source_change():
+    st.session_state.prefer_upload = False
+    st.session_state.youtube_403_blocked = False
+    st.session_state.pipeline_error = None
+
+
+def _on_upload_change():
+    st.session_state.prefer_upload = st.session_state.get("media_uploader") is not None
+    st.session_state.pipeline_error = None
 
 PIPELINE_STEPS = [
     ("audio",      "🔊", "Audio Processing"),
@@ -387,6 +407,14 @@ with st.sidebar:
         "YouTube URL or File Path",
         placeholder="https://youtube.com/watch?v=... or /path/to/file.mp4",
         key="source_input",
+        on_change=_on_source_change,
+    )
+    uploaded_file = st.file_uploader(
+        "Or upload audio/video file",
+        type=["mp3", "wav", "m4a", "mp4", "webm", "ogg", "flac", "mkv", "mov"],
+        key="media_uploader",
+        on_change=_on_upload_change,
+        help="Upload a local audio or video file directly (use this if YouTube blocks hosted downloads).",
     )
 
     language = st.selectbox("Language", ["english", "hinglish"], index=0, key="language_select")
@@ -407,14 +435,20 @@ st.markdown('<div class="hero-sub">Transcribe · Summarise · Chat with your mee
 st.markdown("---")
 
 # ── Run Pipeline ────────────────────────────────────────────────────────────────
+source_text = source.strip()
+use_uploaded = uploaded_file is not None and (st.session_state.prefer_upload or not source_text)
+
 if run_btn and not st.session_state.processing:
-    if not source.strip():
-        st.error("Please enter a YouTube URL or file path.")
+    if not use_uploaded and not source_text:
+        st.session_state.youtube_403_blocked = False
+        st.session_state.pipeline_error = "Please enter a YouTube URL, file path, or upload an audio/video file."
     else:
         st.session_state.processing = True
         st.session_state.pipeline_done = False
         st.session_state.result = None
         st.session_state.chat_history = []
+        st.session_state.youtube_403_blocked = False
+        st.session_state.pipeline_error = None
         st.session_state.pipeline_steps = {step: "pending" for step, _, _ in PIPELINE_STEPS}
 
         progress_placeholder = st.empty()
@@ -426,14 +460,42 @@ if run_btn and not st.session_state.processing:
                 st.progress(progress, text=message)
                 st.info(message)
 
-        try:
-            update_step("audio", "active", 0.05, "🔊 Step 1/6: Downloading and processing audio…")
-            chunks = process_input(source.strip())
+        def _run_audio_pipeline(media_source: str, step_message: str) -> str:
+            update_step("audio", "active", 0.08, step_message)
+            chunks = process_input(media_source)
             update_step("audio", "done", 0.18, "🔊 Audio processing complete")
 
             update_step("transcript", "active", 0.20, "📝 Step 2/6: Transcribing audio…")
-            transcript = transcribe_all(chunks, language)
+            text = transcribe_all(chunks, language)
             update_step("transcript", "done", 0.45, "📝 Transcription complete")
+            return text
+
+        try:
+            if use_uploaded:
+                safe_name = os.path.basename((uploaded_file.name or "uploaded_media.bin").replace("\\", "/"))
+                if safe_name in ("", ".", ".."):
+                    safe_name = "uploaded_media.bin"
+                with tempfile.TemporaryDirectory(prefix="ai_video_upload_") as upload_dir:
+                    upload_path = os.path.join(upload_dir, safe_name)
+                    with open(upload_path, "wb") as out_fh:
+                        out_fh.write(uploaded_file.getbuffer())
+                    transcript = _run_audio_pipeline(upload_path, "🔊 Step 1/6: Processing uploaded audio/video…")
+            elif is_youtube_url(source_text):
+                update_step("audio", "active", 0.05, "🔊 Step 1/6: Checking YouTube subtitles…")
+                transcript = download_youtube_subtitles(source_text, language=language)
+                if transcript:
+                    update_step("audio", "done", 0.18, "📝 Subtitles retrieved (skipped media download)")
+                    update_step("transcript", "done", 0.45, "📝 Transcript prepared from YouTube subtitles")
+                else:
+                    transcript = _run_audio_pipeline(
+                        source_text,
+                        "🔊 Step 1/6: Subtitles unavailable — downloading and processing audio…",
+                    )
+            else:
+                transcript = _run_audio_pipeline(source_text, "🔊 Step 1/6: Processing local audio/video file…")
+
+            if not transcript or not transcript.strip():
+                raise ValueError("Transcript generation returned empty text.")
 
             update_step("title", "active", 0.48, "🏷️ Step 3/6: Generating title…")
             title = generate_title(transcript)
@@ -467,14 +529,41 @@ if run_btn and not st.session_state.processing:
             progress_placeholder.empty()
             st.rerun()
 
+        except YouTubeMediaForbiddenError:
+            for k, _, _ in PIPELINE_STEPS:
+                if st.session_state.pipeline_steps.get(k) == "active":
+                    st.session_state.pipeline_steps[k] = "pending"
+            render_pipeline_status(sidebar_status_placeholder)
+            st.session_state.youtube_403_blocked = True
+            st.session_state.pipeline_error = None
+            progress_placeholder.empty()
         except Exception as e:
             for k, _, _ in PIPELINE_STEPS:
                 if st.session_state.pipeline_steps.get(k) == "active":
                     st.session_state.pipeline_steps[k] = "pending"
             render_pipeline_status(sidebar_status_placeholder)
-            progress_placeholder.error(f"❌ Error: {e}")
+            st.session_state.youtube_403_blocked = False
+            st.session_state.pipeline_error = f"Error: {e}"
+            progress_placeholder.empty()
         finally:
             st.session_state.processing = False
+
+if not st.session_state.processing:
+    if st.session_state.youtube_403_blocked:
+        st.error(
+            "YouTube returned HTTP 403 Forbidden and is refusing media delivery from the hosted server, "
+            "and no usable subtitles were available for this video. Download the audio/video file on your device, "
+            "upload it using **Or upload audio/video file** in the sidebar, then click **Analyse** to transcribe and summarise it.",
+            title="YouTube refused media download (HTTP 403)",
+            icon=":material/cloud_off:",
+        )
+        if uploaded_file is not None:
+            st.info(
+                f"Selected file **{uploaded_file.name}** — click **Analyse** in the sidebar to process it.",
+                icon=":material/upload_file:",
+            )
+    elif st.session_state.pipeline_error:
+        st.error(st.session_state.pipeline_error, icon=":material/error:")
 
 # ── Results ──────────────────────────────────────────────────────────────────────
 if st.session_state.result:

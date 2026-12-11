@@ -1,6 +1,7 @@
 
 import atexit
 import hashlib
+from html import unescape as _html_unescape
 import io
 import json
 import logging
@@ -15,6 +16,8 @@ import tempfile
 import threading
 import time
 import urllib.request
+from urllib.parse import urlparse as _urlparse
+import xml.etree.ElementTree as _ET
 
 _WINDOWS_FFMPEG_DIR = r"C:\ffmpeg\bin"
 _FFMPEG_DIR = (
@@ -46,7 +49,14 @@ _SENSITIVE_HEADER_RE = re.compile(
     r"(?i)(?:\b(authorization|proxy-authorization|cookies?|set-cookie|x-api-key|api[_-]?key|bearer|po[_-]?token)\b\s*[:=]\s*[^\r\n]+|\b(bearer)\s+[A-Za-z0-9._~+/=-]+)"
 )
 _URL_CREDENTIALS_RE = re.compile(r"(https?://)[^/\s@]+@")
-_POT_PARAM_RE = re.compile(r"([?&]pot=)[^&\s]+")
+_POT_PARAM_RE = re.compile(
+    r"([?&](?:pot|sig|lsig|signature|token|key|authuser|s|sparams|ip|expire)=)[^&\s'\"]+",
+    re.IGNORECASE,
+)
+_SIGNED_MEDIA_URL_RE = re.compile(
+    r"(https?://[^/\s'\"]*(?:googlevideo\.com/[^\s'\"?]*|youtube\.com/api/timedtext))\?[^\s'\"]*",
+    re.IGNORECASE,
+)
 
 _POT_PROVIDER_VERSION = "2.0.2"
 _POT_ARCHIVE_URL = (
@@ -60,15 +70,41 @@ _POT_INSTALL_TIMEOUT = 120
 _POT_STARTUP_TIMEOUT = 20.0
 _POT_HEALTH_TIMEOUT = 2.0
 _POT_MAX_ARCHIVE_BYTES = 5 * 1024 * 1024
+_YOUTUBE_HOSTS = {
+    "youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+}
+_SUBTITLE_FORMAT_PREFERENCE = "vtt/srt/json3/ttml/srv3/srv2/srv1/best"
 
 _pot_lock = threading.Lock()
 _pot_server_proc: subprocess.Popen | None = None
+
+
+class YouTubeMediaForbiddenError(RuntimeError):
+    """Raised when YouTube refuses media delivery with HTTP 403 Forbidden."""
+
+
+def is_youtube_url(source: str) -> bool:
+    """Return True when source is an HTTP/HTTPS URL pointing to YouTube."""
+    parsed = _urlparse((source or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    return (
+        host in _YOUTUBE_HOSTS
+        or host.endswith(".youtube.com")
+        or host.endswith(".youtube-nocookie.com")
+    )
 
 
 def _sanitize_diagnostic(message: str) -> str:
     """Redact credentials, tokens, or sensitive header values from diagnostic messages."""
     text = str(message).strip()
     text = _URL_CREDENTIALS_RE.sub(r"\1***@", text)
+    text = _SIGNED_MEDIA_URL_RE.sub(r"\1?[REDACTED]", text)
     text = _POT_PARAM_RE.sub(r"\1[REDACTED]", text)
     return _SENSITIVE_HEADER_RE.sub(
         lambda m: f"{m.group(1) or m.group(2)}: [REDACTED]",
@@ -477,11 +513,344 @@ def download_youtube_audio(url: str) -> str:
             safe_exc,
             f" | {diagnostics}" if diagnostics else "",
         )
+        combined = f"{safe_exc} | yt-dlp diagnostics: {diagnostics}" if diagnostics else safe_exc
+        if (
+            "HTTP Error 403" in safe_exc
+            or "403: Forbidden" in safe_exc
+            or "HTTP Error 403" in diagnostics
+            or "403: Forbidden" in diagnostics
+        ):
+            raise YouTubeMediaForbiddenError(combined) from exc
         if diagnostics:
-            raise RuntimeError(f"{safe_exc} | yt-dlp diagnostics: {diagnostics}") from exc
+            raise RuntimeError(combined) from exc
         raise
 
     return filename
+
+
+def _format_timestamp(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"[{hours:02d}:{minutes:02d}:{secs:02d}]"
+    return f"[{minutes:02d}:{secs:02d}]"
+
+
+def _parse_timecode(raw: str) -> str | None:
+    token = (raw or "").strip().lower()
+    if not token:
+        return None
+    if token.endswith("ms"):
+        try:
+            return _format_timestamp(float(token[:-2]) / 1000.0)
+        except ValueError:
+            return None
+    if token.endswith("s"):
+        try:
+            return _format_timestamp(float(token[:-1]))
+        except ValueError:
+            return None
+    match = re.match(r"^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,]\d+)?$", token)
+    if match:
+        hours = int(match.group(1) or 0)
+        minutes = int(match.group(2))
+        secs = int(match.group(3))
+        return _format_timestamp(hours * 3600 + minutes * 60 + secs)
+    try:
+        return _format_timestamp(float(token))
+    except ValueError:
+        return None
+
+
+def _clean_caption_text(raw: str) -> str:
+    text = re.sub(r"<[^>]+>", "", raw or "")
+    text = re.sub(r"\{\\[^}]+\}", "", text)
+    text = _html_unescape(text)
+    return " ".join(text.split())
+
+
+def _append_caption_lines(
+    emitted: list[str],
+    recent_lines: list[str],
+    timestamp: str | None,
+    raw_lines: list[str],
+) -> None:
+    for line in raw_lines:
+        cleaned = _clean_caption_text(line)
+        if not cleaned or cleaned in recent_lines:
+            continue
+        recent_lines.append(cleaned)
+        if len(recent_lines) > 4:
+            recent_lines.pop(0)
+        emitted.append(f"{timestamp} {cleaned}" if timestamp else cleaned)
+
+
+def _parse_vtt_or_srt(raw: str) -> str:
+    emitted: list[str] = []
+    recent_lines: list[str] = []
+    current_ts: str | None = None
+    in_ignored_block = False
+    saw_cue = False
+    lines = raw.splitlines()
+
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if not stripped:
+            in_ignored_block = False
+            if raw_line == "":
+                current_ts = None
+            continue
+
+        if in_ignored_block:
+            continue
+
+        if not saw_cue and stripped.startswith(("WEBVTT", "Kind:", "Language:")):
+            continue
+
+        if current_ts is None and (
+            stripped in ("NOTE", "STYLE", "REGION")
+            or stripped.startswith(("NOTE ", "NOTE\t", "STYLE ", "STYLE\t", "REGION ", "REGION\t"))
+        ):
+            in_ignored_block = True
+            current_ts = None
+            continue
+
+        if "-->" in stripped:
+            ts_start = stripped.split("-->", 1)[0].strip().split()[0]
+            current_ts = _parse_timecode(ts_start)
+            saw_cue = True
+            continue
+
+        if stripped.isdigit() and idx + 1 < len(lines) and "-->" in lines[idx + 1]:
+            current_ts = None
+            continue
+
+        if saw_cue and current_ts is not None:
+            _append_caption_lines(emitted, recent_lines, current_ts, [stripped])
+
+    return "\n".join(emitted)
+
+
+def _parse_json3(raw: str) -> str:
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        return ""
+    emitted: list[str] = []
+    recent_lines: list[str] = []
+    for event in data.get("events", []):
+        if not isinstance(event, dict):
+            continue
+        segs = event.get("segs") or []
+        text = "".join(seg.get("utf8", "") for seg in segs if isinstance(seg, dict))
+        if not text:
+            continue
+        t_start_ms = event.get("tStartMs")
+        ts = _format_timestamp(float(t_start_ms) / 1000.0) if t_start_ms is not None else None
+        _append_caption_lines(emitted, recent_lines, ts, text.splitlines())
+    return "\n".join(emitted)
+
+
+def _parse_xml_captions(raw: str) -> str:
+    safe_xml = re.sub(r"<!DOCTYPE[^>]*>", "", raw, flags=re.IGNORECASE)
+    root = _ET.fromstring(safe_xml)
+    emitted: list[str] = []
+    recent_lines: list[str] = []
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1].lower()
+        if tag not in ("text", "p"):
+            continue
+        text = "".join(elem.itertext())
+        if not text.strip():
+            continue
+        ts: str | None = None
+        if "t" in elem.attrib:
+            try:
+                ts = _format_timestamp(float(elem.attrib["t"]) / 1000.0)
+            except ValueError:
+                ts = None
+        elif "start" in elem.attrib:
+            ts = _parse_timecode(elem.attrib["start"])
+        elif "begin" in elem.attrib:
+            ts = _parse_timecode(elem.attrib["begin"])
+        _append_caption_lines(emitted, recent_lines, ts, text.splitlines())
+    return "\n".join(emitted)
+
+
+def _parse_subtitle_file(subtitle_path: str) -> str:
+    """Convert a downloaded subtitle file into clean timestamped transcript text."""
+    with open(subtitle_path, "r", encoding="utf-8", errors="replace") as fh:
+        raw = fh.read().lstrip("\ufeff").strip()
+    if not raw:
+        return ""
+
+    ext = os.path.splitext(subtitle_path)[1].lower().lstrip(".")
+    transcript = ""
+    if ext == "json3" or raw.startswith("{"):
+        try:
+            transcript = _parse_json3(raw)
+        except Exception:
+            transcript = ""
+    elif ext in ("ttml", "srv1", "srv2", "srv3", "xml") or raw.startswith("<"):
+        try:
+            transcript = _parse_xml_captions(raw)
+        except Exception:
+            transcript = ""
+    elif ext in ("vtt", "srt") or "-->" in raw:
+        transcript = _parse_vtt_or_srt(raw)
+    else:
+        emitted: list[str] = []
+        recent_lines: list[str] = []
+        _append_caption_lines(emitted, recent_lines, None, raw.splitlines())
+        transcript = "\n".join(emitted)
+
+    transcript = transcript.strip()
+    spoken_text = "\n".join(
+        re.sub(r"^\[\d{2}:\d{2}(?::\d{2})?\]\s*", "", ln)
+        for ln in transcript.splitlines()
+    )
+    if not any(ch.isalnum() for ch in spoken_text):
+        return ""
+    return transcript
+
+
+def _lang_priority_key(lang_code: str, language: str) -> tuple[int, int]:
+    """Return (is_unpreferred, rank) for a subtitle language code."""
+    code = (lang_code or "").strip().lower()
+    if (language or "").strip().lower() == "hinglish":
+        rules = (
+            code == "hi-latn",
+            code.startswith("hi-latn-"),
+            code == "en-in",
+            code.startswith("en-in-"),
+            code == "en",
+            code == "en-orig",
+            code.startswith("en-"),
+            code == "hi",
+            code == "hi-orig",
+            code.startswith("hi-"),
+        )
+    else:
+        rules = (
+            code == "en",
+            code == "en-orig",
+            code.startswith("en-"),
+        )
+
+    for rank, matched in enumerate(rules):
+        if matched:
+            return (0, rank)
+    return (1, len(rules))
+
+
+def _select_preferred_subtitle_lang(
+    normal_subtitles: dict | None,
+    automatic_captions: dict | None,
+    language: str = "english",
+) -> str | None:
+    """Choose the single best subtitle language before yt-dlp downloads files."""
+    candidates: list[tuple[tuple[int, int, int, int], str]] = []
+    for source_tier, bucket in enumerate((normal_subtitles or {}, automatic_captions or {})):
+        for idx, (lang_code, tracks) in enumerate(bucket.items()):
+            if not tracks:
+                continue
+            unpreferred, rank = _lang_priority_key(lang_code, language)
+            candidates.append(((unpreferred, source_tier, rank, idx), lang_code))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def download_youtube_subtitles(url: str, language: str = "english") -> str | None:
+    """Attempt subtitle-only retrieval for YouTube URLs without downloading media."""
+    if not is_youtube_url(url):
+        return None
+
+    ydl_logger = _YtdlpDiagnosticLogger()
+    with tempfile.TemporaryDirectory(prefix="yt_subs_") as sub_dir:
+        sub_opts = {
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitlesformat": _SUBTITLE_FORMAT_PREFERENCE,
+            "ignore_no_formats_error": True,
+            "outtmpl": os.path.join(sub_dir, "%(id)s.%(ext)s"),
+            "noprogress": True,
+            "logger": ydl_logger,
+        }
+        if _FFMPEG_DIR:
+            sub_opts["ffmpeg_location"] = _FFMPEG_DIR
+
+        if _IS_LINUX:
+            os.environ["YTDLP_NO_PLUGINS"] = "1"
+            sub_opts["verbose"] = True
+            sub_opts["extractor_args"] = {
+                "youtube": {
+                    "fetch_pot": ["never"],
+                },
+            }
+
+        base_ydl_cls = yt_dlp.YoutubeDL
+        if isinstance(base_ydl_cls, type) and issubclass(base_ydl_cls, yt_dlp.YoutubeDL):
+            class _PreferredSubtitleYDL(base_ydl_cls):
+                def process_subtitles(self, video_id, normal_subtitles, automatic_captions):
+                    selected_lang = _select_preferred_subtitle_lang(
+                        normal_subtitles,
+                        automatic_captions,
+                        language=language,
+                    )
+                    prev_langs = self.params.get("subtitleslangs")
+                    if selected_lang and not prev_langs:
+                        self.params["subtitleslangs"] = [f"^{re.escape(selected_lang)}$"]
+                    try:
+                        return super().process_subtitles(
+                            video_id, normal_subtitles, automatic_captions
+                        )
+                    finally:
+                        self.params["subtitleslangs"] = prev_langs
+
+            ydl_cls = _PreferredSubtitleYDL
+        else:
+            ydl_cls = base_ydl_cls
+
+        try:
+            with ydl_cls(sub_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if info and "entries" in info:
+                    info = next((entry for entry in info["entries"] if entry), None)
+        except Exception as exc:
+            safe_exc = _sanitize_diagnostic(str(exc))
+            diagnostics = ydl_logger.summary(exclude_text=safe_exc)
+            _logger.warning(
+                "YouTube subtitle retrieval failed, falling back to audio: %s%s",
+                safe_exc,
+                f" | {diagnostics}" if diagnostics else "",
+            )
+            return None
+
+        requested_subs = (info or {}).get("requested_subtitles") or {}
+        candidate_paths: list[str] = []
+        for _, sub_meta in sorted(
+            requested_subs.items(),
+            key=lambda item: _lang_priority_key(item[0], language),
+        ):
+            if isinstance(sub_meta, dict) and sub_meta.get("filepath"):
+                candidate_paths.append(sub_meta["filepath"])
+        for entry in sorted(os.listdir(sub_dir)):
+            full_path = os.path.join(sub_dir, entry)
+            if full_path not in candidate_paths and os.path.isfile(full_path):
+                candidate_paths.append(full_path)
+
+        for path in candidate_paths:
+            if not os.path.isfile(path):
+                continue
+            transcript = _parse_subtitle_file(path)
+            if transcript:
+                return transcript
+
+    return None
 
 
 def convert_to_wav(input_path: str) -> str:
@@ -513,6 +882,11 @@ def chunk_audio(wav_path: str, chunk_minutes: int = 10) -> list:
 
 
 def process_input(source: str) -> list:
-    data = download_youtube_audio(source)
+    if os.path.isfile(source):
+        data = source
+    elif not is_youtube_url(source) and not (source or "").strip().startswith(("http://", "https://")):
+        raise FileNotFoundError(f"Audio/video file not found: {source}")
+    else:
+        data = download_youtube_audio(source)
     data_final = convert_to_wav(data)
     return chunk_audio(data_final)
