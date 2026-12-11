@@ -456,7 +456,7 @@ def download_youtube_audio(url: str) -> str:
             ydl_opts["verbose"] = True
             ydl_opts["extractor_args"] = {
                 "youtube": {
-                    "player_client": ["mweb"],
+                    "player_client": ["tv_downgraded"],
                     "fetch_pot": ["always"],
                 },
                 "youtubepot-bgutilhttp": {
