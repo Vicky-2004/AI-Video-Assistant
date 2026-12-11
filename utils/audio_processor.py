@@ -463,7 +463,6 @@ def download_youtube_audio(url: str) -> str:
                     "base_url": [_POT_BASE_URL],
                 },
             }
-            ydl_opts["check_formats"] = "selected"
         else:
             _logger.warning("Proceeding on Linux without local PO Token server.")
 
