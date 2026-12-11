@@ -26,6 +26,10 @@ _FFMPEG_DIR = (
 if _FFMPEG_DIR and _FFMPEG_DIR not in os.environ.get("PATH", "").split(os.pathsep):
     os.environ["PATH"] = _FFMPEG_DIR + os.pathsep + os.environ.get("PATH", "")
 
+_IS_LINUX = sys.platform.startswith("linux")
+if _IS_LINUX:
+    os.environ["YTDLP_NO_PLUGINS"] = "1"
+
 import yt_dlp
 from pydub import AudioSegment
 
@@ -37,7 +41,6 @@ DOWNLOAD_DIR = 'downloades'
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 _logger = logging.getLogger(__name__)
-_IS_LINUX = sys.platform.startswith("linux")
 _MAX_DIAGNOSTICS = 8
 _SENSITIVE_HEADER_RE = re.compile(
     r"(?i)(?:\b(authorization|proxy-authorization|cookies?|set-cookie|x-api-key|api[_-]?key|bearer|po[_-]?token)\b\s*[:=]\s*[^\r\n]+|\b(bearer)\s+[A-Za-z0-9._~+/=-]+)"
@@ -452,19 +455,13 @@ def download_youtube_audio(url: str) -> str:
         ydl_opts["ffmpeg_location"] = _FFMPEG_DIR
 
     if _IS_LINUX:
-        if _ensure_pot_server(ydl_logger):
-            ydl_opts["verbose"] = True
-            ydl_opts["extractor_args"] = {
-                "youtube": {
-                    "player_client": ["tv_downgraded"],
-                    "fetch_pot": ["always"],
-                },
-                "youtubepot-bgutilhttp": {
-                    "base_url": [_POT_BASE_URL],
-                },
-            }
-        else:
-            _logger.warning("Proceeding on Linux without local PO Token server.")
+        os.environ["YTDLP_NO_PLUGINS"] = "1"
+        ydl_opts["verbose"] = True
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "fetch_pot": ["never"],
+            },
+        }
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
