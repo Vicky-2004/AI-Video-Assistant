@@ -245,6 +245,37 @@ def _find_deno_exe() -> str | None:
     return None
 
 
+def _find_js_executable(*names: str) -> str | None:
+    """Locate a JavaScript runtime executable on PATH or in Python's scripts directory."""
+    scripts_dir = sysconfig.get_path("scripts") or ""
+    for name in names:
+        on_path = shutil.which(name)
+        if on_path:
+            return on_path
+        exe_name = f"{name}.exe" if os.name == "nt" else name
+        if scripts_dir:
+            candidate = os.path.join(scripts_dir, exe_name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def _detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Detect available yt-dlp-supported JavaScript runtimes without hardcoded paths."""
+    runtime_candidates = (
+        ("deno", ("deno",)),
+        ("node", ("node",)),
+        ("bun", ("bun",)),
+        ("quickjs", ("qjs", "quickjs")),
+    )
+    detected: dict[str, dict[str, str]] = {}
+    for runtime_key, exe_names in runtime_candidates:
+        exe_path = _find_deno_exe() if runtime_key == "deno" else _find_js_executable(*exe_names)
+        if exe_path:
+            detected[runtime_key] = {"path": exe_path}
+    return detected
+
+
 def _get_pot_cache_dir() -> str:
     """Return a writable cache directory for the pinned PO Token provider server."""
     base = os.getenv("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
@@ -489,6 +520,10 @@ def download_youtube_audio(url: str) -> str:
     }
     if _FFMPEG_DIR:
         ydl_opts["ffmpeg_location"] = _FFMPEG_DIR
+
+    js_runtimes = _detect_js_runtimes()
+    if js_runtimes:
+        ydl_opts["js_runtimes"] = js_runtimes
 
     if _IS_LINUX:
         os.environ["YTDLP_NO_PLUGINS"] = "1"
@@ -779,9 +814,16 @@ def download_youtube_subtitles(url: str, language: str = "english") -> str | Non
             "outtmpl": os.path.join(sub_dir, "%(id)s.%(ext)s"),
             "noprogress": True,
             "logger": ydl_logger,
+            "retries": 0,
+            "fragment_retries": 0,
+            "extractor_retries": 0,
         }
         if _FFMPEG_DIR:
             sub_opts["ffmpeg_location"] = _FFMPEG_DIR
+
+        js_runtimes = _detect_js_runtimes()
+        if js_runtimes:
+            sub_opts["js_runtimes"] = js_runtimes
 
         if _IS_LINUX:
             os.environ["YTDLP_NO_PLUGINS"] = "1"
@@ -823,11 +865,24 @@ def download_youtube_subtitles(url: str, language: str = "english") -> str | Non
         except Exception as exc:
             safe_exc = _sanitize_diagnostic(str(exc))
             diagnostics = ydl_logger.summary(exclude_text=safe_exc)
-            _logger.warning(
-                "YouTube subtitle retrieval failed, falling back to audio: %s%s",
-                safe_exc,
-                f" | {diagnostics}" if diagnostics else "",
-            )
+            combined = f"{safe_exc} | {diagnostics}" if diagnostics else safe_exc
+            if (
+                "HTTP Error 429" in combined
+                or "429: Too Many Requests" in combined
+                or "Too Many Requests" in combined
+            ):
+                _logger.warning(
+                    "YouTube subtitle download rate-limited (HTTP 429); "
+                    "skipping subtitle retries and falling back to audio: %s%s",
+                    safe_exc,
+                    f" | {diagnostics}" if diagnostics else "",
+                )
+            else:
+                _logger.warning(
+                    "YouTube subtitle retrieval failed, falling back to audio: %s%s",
+                    safe_exc,
+                    f" | {diagnostics}" if diagnostics else "",
+                )
             return None
 
         requested_subs = (info or {}).get("requested_subtitles") or {}

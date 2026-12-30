@@ -594,6 +594,69 @@ class FallbackPipelineTests(unittest.TestCase):
         else:
             self.assertNotIn("ffmpeg_location", opts)
 
+    def test_js_runtime_detection_and_subtitle_429_no_retries(self):
+        captured_sub_opts = {}
+        captured_audio_opts = {}
+
+        fake_runtimes = {"deno": {"path": "C:/fake/deno.exe"}, "node": {"path": "C:/fake/node.exe"}}
+
+        class Fake429SubYDL:
+            def __init__(self, opts):
+                captured_sub_opts.update(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def extract_info(self, url, download=True):
+                raise yt_dlp.utils.DownloadError(
+                    "Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests"
+                )
+
+        class FakeAudioYDL:
+            def __init__(self, opts):
+                captured_audio_opts.update(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def extract_info(self, url, download=True):
+                return {"requested_downloads": [{"filepath": "downloades/test.wav"}]}
+
+        with (
+            patch.object(ap, "_detect_js_runtimes", return_value=fake_runtimes),
+            patch.object(ap.yt_dlp, "YoutubeDL", Fake429SubYDL),
+            self.assertLogs(ap._logger, level=logging.WARNING) as logs,
+        ):
+            result = ap.download_youtube_subtitles("https://www.youtube.com/watch?v=rate429")
+
+        self.assertIsNone(result)
+        self.assertEqual(captured_sub_opts.get("js_runtimes"), fake_runtimes)
+        self.assertEqual(captured_sub_opts.get("retries"), 0)
+        self.assertEqual(captured_sub_opts.get("fragment_retries"), 0)
+        self.assertEqual(captured_sub_opts.get("extractor_retries"), 0)
+        self.assertTrue(any("HTTP 429" in msg and "skipping subtitle retries" in msg for msg in logs.output))
+
+        with (
+            patch.object(ap, "_detect_js_runtimes", return_value=fake_runtimes),
+            patch.object(ap.yt_dlp, "YoutubeDL", FakeAudioYDL),
+        ):
+            path = ap.download_youtube_audio("https://www.youtube.com/watch?v=audiojs")
+
+        self.assertEqual(path, "downloades/test.wav")
+        self.assertEqual(captured_audio_opts.get("js_runtimes"), fake_runtimes)
+
+        detected = ap._detect_js_runtimes()
+        self.assertIsInstance(detected, dict)
+        for runtime_name, cfg in detected.items():
+            self.assertIn(runtime_name, {"deno", "node", "bun", "quickjs"})
+            self.assertTrue(os.path.isfile(cfg["path"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

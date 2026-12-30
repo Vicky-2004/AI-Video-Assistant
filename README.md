@@ -10,7 +10,7 @@ AI Video Assistant is a Python application that turns YouTube videos into struct
 - **Dual-Engine Transcription**:
   - **English**: Local speech-to-text transcription using OpenAI Whisper (`base` model by default).
   - **Hinglish**: Splits chunks into 25-second slices and transcribes/translates to English via the Sarvam AI REST API (`saaras:v2.5`).
-- **Title & Map-Reduce Summarization**: Generates a short session title (max 8 words) and combines 3,000-character chunk summaries into a bullet-point meeting summary via Groq (`openai/gpt-oss-120b`).
+- **Title & Map-Reduce Summarization**: Generates a short session title (max 8 words) and combines 3,000-character chunk summaries into a bullet-point meeting summary via Groq (`openai/gpt-oss-20b`).
 - **Structured Meeting Extraction**: Extracts **Action Items**, **Key Decisions**, and **Open Questions** across transcript chunks, filters out empty chunk responses, deduplicates results, and retries HTTP `429` rate limits with backoff.
 - **RAG Q&A Chat**: Indexes 500-character transcript chunks into ChromaDB using `all-MiniLM-L6-v2` embeddings and answers follow-up questions strictly from retrieved transcript context.
 - **Two Interfaces**:
@@ -27,7 +27,7 @@ AI Video Assistant is a Python application that turns YouTube videos into struct
 | Web UI | Streamlit |
 | Audio & Media | `yt-dlp`, FFmpeg, `pydub`, `audioop-lts` |
 | Speech-to-Text | OpenAI Whisper (`openai-whisper` + PyTorch), Sarvam AI (`requests`) |
-| LLM & Orchestration | Groq API (`openai/gpt-oss-120b`), `langchain-groq`, LangChain (`langchain-core`, `langchain-text-splitters`, `langchain-community`) |
+| LLM & Orchestration | Groq API (`openai/gpt-oss-20b`), `langchain-groq`, LangChain (`langchain-core`, `langchain-text-splitters`, `langchain-community`) |
 | Embeddings & Vector DB | `sentence-transformers` (`all-MiniLM-L6-v2`), ChromaDB (`langchain-chroma`, `chromadb`) |
 | Configuration | `python-dotenv` |
 
